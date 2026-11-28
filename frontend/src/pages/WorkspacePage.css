@@ -16,6 +16,7 @@
 .workspace :focus-visible, .ws-file:focus-within { outline: 2px solid #72e4eb; outline-offset: 3px; }
 .ws-file { position: relative; display: grid; place-items: center; gap: 4px; padding: 23px 12px; border: 1px dashed #496477; border-radius: 10px; background: #102331; text-align: center; overflow-wrap: anywhere; cursor: pointer; }
 .ws-file svg { color: #75dce6; margin-bottom: 5px; }
+.ws-selected-files { list-style: decimal; padding-left: 24px; margin: 12px 0; font-size: 14px; overflow-wrap: anywhere; }
 .ws-file input { position: absolute; inset: 0; opacity: 0; width: 100%; height: 100%; cursor: pointer; }
 .ws-file small, .ws-job-foot small, .ws-hint, .ws-retention { color: #a4b4c6; font-size: 12px; }
 .ws-fields { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin: 19px 0 10px; }

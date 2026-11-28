@@ -10,9 +10,9 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, UploadFile, Request, Response, Query
 from pydantic import BaseModel, Field
 from pypdf import PdfReader
-from sqlalchemy import or_
+from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from ..config import settings
 from ..database import get_workspace_db
@@ -58,10 +58,15 @@ def summary(job, ticket=None, receipt=None, workspace=None, user=None, preview_o
     status = job.job_status
     if status == "PENDING" and job.expires_at <= datetime.utcnow():
         status = "EXPIRED"
+    owner = owns_preview(job, ticket, workspace, user, preview_owner)
     return {
-        "canPreview": (status == "PENDING" and job.cleanup_status == "PENDING"
-                       and owns_preview(job, ticket, workspace, user, preview_owner)),
-        "code": ticket.pin if ticket and status == "PENDING" and (job.workspace_hash == workspace or (user and ticket.owner_account == user.id)) else None,
+        "roomId": job.room_id or job.job_id, "position": job.room_position or 1,
+        "ownRoom": bool(job.room_id and owner),
+        "canPreview": status in ("PENDING", "WAITING") and job.cleanup_status == "PENDING" and owner,
+        "code": ticket.pin if ticket and status == "PENDING" and (
+            owner or (job.workspace_hash == workspace and
+                      (not job.room_id or (not job.preview_owner_hash and not ticket.owner_account)))
+        ) else None,
         "receiptId": receipt.receipt_id if receipt else None,
         "received": bool(ticket and (ticket.receiver == workspace or (user and ticket.receiver_account == user.id))),
         "printedHere": bool(ticket and (ticket.printer_actor == workspace or (user and ticket.printer_account == user.id))),
@@ -70,7 +75,7 @@ def summary(job, ticket=None, receipt=None, workspace=None, user=None, preview_o
         "pages": job.total_document_pages, "selected": job.selected_pages_count,
         "range": job.page_range, "copies": job.copies, "orientation": job.orientation,
         "duplex": job.duplex, "color": job.color_mode, "sheets": job.total_sheets,
-        "expiresAt": job.expires_at.replace(tzinfo=timezone.utc),
+        "expiresAt": job.expires_at.replace(tzinfo=timezone.utc) if job.expires_at else None,
         "purged": job.cleanup_status == "COMPLETED",
     }
 
@@ -114,9 +119,14 @@ def claim_job(code, request, workspace, user, db, allow_sender):
         changed = ticket.filter(JobHandoff.job_id == match.job_id).update(
             {"pin": None, "claimed": now, "receiver": workspace, "receiver_account": user.id if user else None},
             synchronize_session=False)
-        db.commit()
         if changed:
-            return {"received": True, "jobId": match.job_id}
+            members = select(PrintJob.job_id).where(PrintJob.room_id == match.job_id)
+            db.query(JobHandoff).filter(JobHandoff.job_id.in_(members)).update(
+                {"claimed": now, "receiver": workspace, "receiver_account": user.id if user else None},
+                synchronize_session=False)
+            db.commit()
+            return {"received": True, "jobId": match.job_id, "roomId": match.job_id}
+        db.rollback()
     raise HTTPException(409, "Room code unavailable. Check the digits or ask the customer for a fresh code.")
 
 
@@ -132,7 +142,8 @@ def received_job(db, job_id, workspace, user):
 
 
 def check_preview(job):
-    if job.job_status != "PENDING" or job.cleanup_status != "PENDING" or job.expires_at <= datetime.utcnow():
+    if (job.job_status not in ("PENDING", "WAITING") or job.cleanup_status != "PENDING"
+            or (job.expires_at is not None and job.expires_at <= datetime.utcnow())):
         raise HTTPException(410, "The preview has closed because this file was released or expired.")
 
 
@@ -169,67 +180,134 @@ def download_receipt(job_id: str, workspace=Depends(room), user=Depends(current_
                              "Content-Disposition": f'attachment; filename="{receipt.receipt_id}.pdf"'})
 
 
+def prepare_upload(file, workspace, preview_owner, page_range, copies, orientation, color, duplex):
+    document = file.file.read(settings.MAX_FILE_SIZE_BYTES + 1)
+    filename = sanitize_filename(file.filename or "")
+    try:
+        validate_pdf_content(document, file.filename or "")
+        pdf = PdfReader(BytesIO(document))
+        if pdf.is_encrypted:
+            raise ValueError("Choose a readable, password-free PDF with at least one page.")
+        count = len(pdf.pages)
+        if not count:
+            raise ValueError("The PDF has no pages to print.")
+        _, selected = parse_and_validate_page_range(page_range, count)
+    except HTTPException as exc:
+        raise HTTPException(exc.status_code, f"{filename}: {exc.detail}") from exc
+    except ValueError as exc:
+        raise HTTPException(400, f"{filename}: {exc}") from exc
+    except Exception as exc:
+        raise HTTPException(400, f"{filename}: Choose a readable, password-free PDF.") from exc
+
+    job = PrintJob(
+        job_id=f"PS-{uuid4().hex}", workspace_hash=workspace, customer_id="workspace",
+        preview_owner_hash=preview_owner, key_id=f"KEY-{uuid4().hex}", release_pin="",
+        original_filename=filename, document_hash=calculate_sha256(document), file_size=len(document),
+        configured_at=datetime.utcnow(), total_document_pages=count, page_count=count,
+        selected_pages_count=selected, page_range=page_range.strip().lower() or "all", copies=copies,
+        orientation=orientation, color_mode=color, duplex=duplex, job_status="WAITING",
+    )
+    job.calculate_cost()
+    job.rate_per_page = job.total_cost = 0
+    return job, document
+
+
+def new_room_ticket(db, job_id, owner_account):
+    for _ in range(16):
+        try:
+            with db.begin_nested():
+                ticket = JobHandoff(job_id=job_id, pin=f"{secrets.randbelow(1000000):06d}",
+                                    owner_account=owner_account)
+                db.add(ticket)
+                db.flush()
+            return ticket
+        except IntegrityError:
+            continue
+    raise HTTPException(503, "Room codes are busy. Please try again.")
+
+
+def lock_open_room(db, room_id, workspace, user, preview_owner):
+    # Serialize an append with code redemption and other appends before reading the queue.
+    db.query(JobHandoff).filter_by(job_id=room_id).update({JobHandoff.job_id: JobHandoff.job_id})
+    head = db.get(PrintJob, room_id)
+    ticket = db.get(JobHandoff, room_id)
+    if not head or head.room_id != room_id or not ticket or not owns_preview(head, ticket, workspace, user, preview_owner):
+        raise HTTPException(404, "Print room unavailable.")
+    members = db.query(PrintJob).filter_by(room_id=room_id)
+    closed = members.filter(or_(PrintJob.job_status.in_(("EXPIRED", "UNCONFIRMED")),
+                                (PrintJob.job_status == "PENDING") & (PrintJob.expires_at <= datetime.utcnow()))).first()
+    active = members.filter(PrintJob.job_status.in_(("WAITING", "PENDING", "SUBMITTING", "PRINTING", "DEMO_PRINTING"))).first()
+    if closed or not active:
+        raise HTTPException(409, "This room has closed. Choose New room to send more files.")
+    last = members.order_by(PrintJob.room_position.desc()).first()
+    return ticket, last.room_position + 1
+
+
 @router.post("/jobs", status_code=201)
 def send_job(
-    file: UploadFile = File(...),
-    page_range: str = Form("all", max_length=128),
-    copies: int = Form(1, ge=1, le=50),
+    file: list[UploadFile] = File(...), room_id: str | None = Form(None, max_length=64),
+    request_id: str | None = Form(None, pattern=r"^[a-f0-9]{32}$"),
+    page_range: str = Form("all", max_length=128), copies: int = Form(1, ge=1, le=50),
     orientation: Literal["portrait", "landscape"] = Form("portrait"),
     color: Literal["black_and_white", "color"] = Form("black_and_white"),
     duplex: Literal["single_sided", "double_sided"] = Form("single_sided"),
     workspace=Depends(room), user=Depends(current_account), preview_owner=Depends(preview_owner_hash),
     db: Session = Depends(get_workspace_db),
 ):
-    document = file.file.read(settings.MAX_FILE_SIZE_BYTES + 1)
-    validate_pdf_content(document, file.filename or "")
-    try:
-        pdf = PdfReader(BytesIO(document))
-        if pdf.is_encrypted:
-            raise ValueError("Remove the PDF password before sending.")
-        count = len(pdf.pages)
-    except Exception as exc:
-        raise HTTPException(400, "Choose a readable, password-free PDF.") from exc
-    try:
-        _, selected = parse_and_validate_page_range(page_range, count)
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
+    owner_account = user.id if user else None
+    request_key = hashlib.sha256(f"{workspace}:{owner_account or preview_owner}:{request_id}".encode()).hexdigest() if request_id else None
 
-    now = datetime.utcnow()
-    job = PrintJob(
-        job_id=f"PS-{uuid4().hex}", workspace_hash=workspace, customer_id="workspace",
-        preview_owner_hash=None if user else preview_owner,
-        key_id=f"KEY-{uuid4().hex}", release_pin="", original_filename=sanitize_filename(file.filename),
-        document_hash=calculate_sha256(document), file_size=len(document), configured_at=now,
-        total_document_pages=count, page_count=count, selected_pages_count=selected,
-        page_range=page_range.strip().lower() or "all", copies=copies, orientation=orientation,
-        color_mode=color, duplex=duplex, job_status="PENDING",
-        expires_at=now + timedelta(minutes=settings.JOB_EXPIRATION_DEFAULT_MINUTES),
-    )
-    job.calculate_cost()
-    job.rate_per_page = job.total_cost = 0
+    def upload_summary(job):
+        return summary(job, db.get(JobHandoff, job.job_id), workspace=workspace, user=user, preview_owner=preview_owner)
+
+    if request_key:
+        existing = db.query(PrintJob).filter_by(upload_request=request_key).first()
+        if existing:
+            return upload_summary(existing)
+
+    jobs = []
     try:
-        job.encrypted_file_path, _ = encryption_manager.encrypt_document(document, job.job_id, job.key_id)
-        db.add(job)
-        db.flush()
-        for _ in range(16):
-            try:
-                with db.begin_nested():
-                    ticket = JobHandoff(job_id=job.job_id, pin=f"{secrets.randbelow(1000000):06d}",
-                                        owner_account=user.id if user else None)
-                    db.add(ticket)
-                    db.flush()
-                break
-            except IntegrityError:
-                continue
+        for upload in file:
+            job, document = prepare_upload(upload, workspace, None if user else preview_owner,
+                                           page_range, copies, orientation, color, duplex)
+            jobs.append(job)
+            job.encrypted_file_path, _ = encryption_manager.encrypt_document(document, job.job_id, job.key_id)
+            del document
+
+        first = jobs[0]
+        first.upload_request = request_key
+        if room_id:
+            head_ticket, position = lock_open_room(db, room_id, workspace, user, preview_owner)
         else:
-            raise HTTPException(503, "Release codes are busy. Please try again.")
+            room_id, position = first.job_id, 1
+            first.job_status = "PENDING"
+            first.expires_at = datetime.utcnow() + timedelta(minutes=settings.JOB_EXPIRATION_DEFAULT_MINUTES)
+            # Establish a write transaction before the PIN-allocation savepoint.
+            first.room_id, first.room_position = room_id, position
+            db.add(first)
+            db.flush()
+            head_ticket = new_room_ticket(db, first.job_id, owner_account)
+
+        for index, job in enumerate(jobs, position):
+            job.room_id, job.room_position = room_id, index
+            db.add(job)
+            if job.job_id != room_id:
+                if not head_ticket.owner_account:
+                    job.preview_owner_hash = preview_owner
+                db.add(JobHandoff(job_id=job.job_id, owner_account=head_ticket.owner_account, receiver=head_ticket.receiver,
+                                  receiver_account=head_ticket.receiver_account, claimed=head_ticket.claimed))
         db.commit()
-    except Exception:
+    except Exception as exc:
         db.rollback()
-        for path in (settings.STORAGE_DIR / f"{job.job_id}.enc", settings.KEYS_DIR / f"{job.key_id}.key"):
-            cleanup_service.secure_wipe_file(path)
+        for job in jobs:
+            for path in (settings.STORAGE_DIR / f"{job.job_id}.enc", settings.KEYS_DIR / f"{job.key_id}.key"):
+                cleanup_service.secure_wipe_file(path)
+        if request_key and isinstance(exc, IntegrityError):
+            existing = db.query(PrintJob).filter_by(upload_request=request_key).first()
+            if existing:
+                return upload_summary(existing)
         raise
-    return summary(job, ticket, workspace=workspace, user=user, preview_owner=preview_owner)
+    return upload_summary(first)
 
 
 @router.post("/jobs/{job_id}/print")
@@ -238,6 +316,10 @@ def print_job(job_id: str, workspace=Depends(room), user=Depends(current_account
     job = query.first()
     if not job:
         raise HTTPException(404, "Job not found in this workspace.")
+    if job.room_id:
+        received_job(db, job_id, workspace, user)
+    if job.job_status == "WAITING":
+        raise HTTPException(409, "This file is waiting for its turn in the room.")
     if job.expires_at <= datetime.utcnow() or job.cleanup_status == "COMPLETED":
         raise HTTPException(410, "This file has expired.")
     if job.job_status != "PENDING":
@@ -350,3 +432,19 @@ def refresh_workspace_jobs(db, now=None):
         except Exception:
             db.rollback()
             log.exception("Could not update print job %s", job.job_id)
+
+    waiting = db.query(PrintJob).filter_by(job_status="WAITING")
+    if waiting.first() is None:
+        return
+    # Stop the whole room if it was abandoned or the printer lost track of a file.
+    sibling = aliased(PrintJob)
+    same_room = select(sibling.job_id).where(sibling.room_id == PrintJob.room_id).correlate(PrintJob)
+    waiting.filter(same_room.where(sibling.job_status.in_(("EXPIRED", "UNCONFIRMED"))).exists()).update(
+        {"job_status": "EXPIRED", "expires_at": now}, synchronize_session=False)
+    # Only the immediate successor receives a fresh release window. This also recovers after restart.
+    previous_finished = same_room.where(sibling.room_position == PrintJob.room_position - 1,
+                                        sibling.job_status.in_(("PRINTED", "DEMO_COMPLETED", "PRINT_FAILED")))
+    waiting.filter(previous_finished.exists()).update(
+        {"job_status": "PENDING", "expires_at": now + timedelta(minutes=settings.JOB_EXPIRATION_DEFAULT_MINUTES)},
+        synchronize_session=False)
+    db.commit()

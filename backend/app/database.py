@@ -29,6 +29,9 @@ def ensure_schema_migrations(engine):
             columns_to_add = [
                 ("total_document_pages", "INTEGER DEFAULT 1 NOT NULL"),
                 ("workspace_hash", "VARCHAR(64)"),
+                ("room_id", "VARCHAR(64)"),
+                ("room_position", "INTEGER"),
+                ("upload_request", "VARCHAR(64)"),
                 ("preview_owner_hash", "VARCHAR(64)"),
                 ("ipp_job_id", "INTEGER"),
                 ("ipp_printer_uri", "VARCHAR(512)"),
@@ -56,6 +59,8 @@ def ensure_schema_migrations(engine):
             for col_name, col_def in columns_to_add:
                 if col_name not in existing_cols:
                     conn.execute(text(f"ALTER TABLE print_jobs ADD COLUMN {col_name} {col_def};"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_print_jobs_room_id ON print_jobs (room_id)"))
+            conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ix_print_jobs_upload_request ON print_jobs (upload_request)"))
 
             # Ensure one_time_tokens table exists
             conn.execute(text("""

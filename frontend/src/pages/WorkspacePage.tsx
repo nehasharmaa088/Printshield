@@ -14,6 +14,9 @@ import './WorkspacePage.css';
 interface Job {
   id: string;
   filename: string;
+  roomId: string;
+  position: number;
+  ownRoom: boolean;
   status: string;
   pages: number;
   selected: number;
@@ -23,7 +26,7 @@ interface Job {
   orientation: string;
   color: string;
   duplex: string;
-  expiresAt: string;
+  expiresAt: string | null;
   purged: boolean;
   code: string | null;
   receiptId: string | null;
@@ -59,10 +62,21 @@ async function workspaceRequest<T>(headers: Record<string, string>, path: string
 
 // Human-readable display labels for backend job lifecycle states.
 const statusLabels: Record<string, string> = {
-  PENDING: 'Ready to print', SUBMITTING: 'Sending to printer', PRINTING: 'At the printer',
+  WAITING: 'Waiting in room', PENDING: 'Ready to print', SUBMITTING: 'Sending to printer', PRINTING: 'At the printer',
   DEMO_PRINTING: 'Printing in progress (demo)', DEMO_COMPLETED: 'Demo complete',
   PRINTED: 'Printed', PRINT_FAILED: 'Print failed', EXPIRED: 'Expired', UNCONFIRMED: 'Check printer',
 };
+
+function groupRooms(jobs: Job[]) {
+  const rooms = new Map<string, Job[]>();
+  for (const job of jobs) {
+    const files = rooms.get(job.roomId);
+    if (files) files.push(job);
+    else rooms.set(job.roomId, [job]);
+  }
+  for (const files of rooms.values()) files.sort((a, b) => a.position - b.position);
+  return rooms;
+}
 
 export function WorkspacePage() {
   const { pathname, search } = useLocation();
@@ -86,16 +100,23 @@ export function WorkspacePage() {
     else window.scrollTo(0, 0);
   }, [pathname, search]);
   const [jobs, setJobs] = useState<Job[]>([]);
-  const [activeJob, setActiveJob] = useState(() => sessionStorage.getItem('ps-open-job') || '');
+  const [activeRoom, setActiveRoom] = useState(() => sessionStorage.getItem('ps-open-job') || '');
   const receivedJobs = jobs.filter(job => job.received);
-  const shownJobs = isOperator ? receivedJobs.filter(job => job.id === activeJob) : jobs;
+  const rooms = groupRooms(isOperator ? receivedJobs : jobs);
+  const shownJobs = isOperator ? rooms.get(activeRoom) || [] : isAudit ? jobs : Array.from(rooms.values()).flat();
+  const openRooms = Array.from(rooms.values()).filter(files => files.some(job => job.ownRoom &&
+    ['WAITING', 'PENDING', 'SUBMITTING', 'PRINTING', 'DEMO_PRINTING'].includes(job.status)));
+  const [targetRoom, setTargetRoom] = useState<string | null>(null);
+  const uploadRoom = targetRoom === null ? openRooms[0]?.[0].roomId || '' :
+    openRooms.some(([head]) => head.roomId === targetRoom) ? targetRoom : '';
   const [printerConfigured, setPrinterConfigured] = useState<boolean>();
   const [connected, setConnected] = useState<boolean>();
   const [sending, setSending] = useState(false);
   const [printing, setPrinting] = useState<string[]>([]);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
-  const [file, setFile] = useState<File | null>(null);
+  const [files, setFiles] = useState<File[]>([]);
+  const requestId = useRef('');
   const [share, setShare] = useState(false);
   const [copied, setCopied] = useState(false);
   const generation = useRef(0);
@@ -135,17 +156,23 @@ export function WorkspacePage() {
   // Upload a PDF and its print settings into the shared workspace queue.
   async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!file || sending) return;
+    if (!files.length || sending) return;
     const form = event.currentTarget;
+    const body = new FormData(form);
+    if (uploadRoom) body.set('room_id', uploadRoom);
+    requestId.current ||= randomKey();
+    body.set('request_id', requestId.current);
     setSending(true);
     setError('');
     setMessage('');
     try {
-      const job = await workspaceRequest<Job>(headers, '', { method: 'POST', body: new FormData(form) });
-      setMessage(job.filename + ' is queued. You can preview it below and give the operator its room code.');
-      setJobs(previous => [job, ...previous.filter(item => item.id !== job.id)]);
+      const job = await workspaceRequest<Job>(headers, '', { method: 'POST', body });
+      setMessage(files.length === 1 ? job.filename + ' was added to the room.' : files.length + ' PDFs were added to the same room.');
+      setJobs(previous => previous.some(item => item.id === job.id) ? previous : [job, ...previous]);
+      setTargetRoom(job.roomId);
       form.reset();
-      setFile(null);
+      setFiles([]);
+      requestId.current = '';
       await refresh();
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not send the file.');
@@ -154,17 +181,17 @@ export function WorkspacePage() {
     }
   }
 
-  function selectJob(id: string) {
-    setActiveJob(id);
+  function selectRoom(id: string) {
+    setActiveRoom(id);
     sessionStorage.setItem('ps-open-job', id);
   }
 
   // Redeem a customer's 6-digit room code on the operator kiosk to claim and inspect that job.
   async function openRoom(code: string) {
-    const result = await workspaceRequest<{jobId:string}>(headers, '/open-room', {method:'POST',
+    const result = await workspaceRequest<{roomId:string}>(headers, '/open-room', {method:'POST',
       headers:{'Content-Type':'application/json'}, body:JSON.stringify({code})});
-    selectJob(result.jobId);
-    setMessage('Room opened. Review the print settings below.');
+    selectRoom(result.roomId);
+    setMessage('Room opened. Print the files in the order shown below.');
     setError('');
     await refresh();
   }
@@ -201,7 +228,7 @@ export function WorkspacePage() {
       </button></div>
       <p className="ws-intro">{isAudit ? 'Review job settings, expiry, and cleanup for this workspace. Completed jobs include a signed receipt.'
         : isOperator ? 'Review incoming jobs and release them to the station printer. Open a room with the customer code.'
-        : 'Send a PDF with its print settings, then give the operator the room code shown beside your file.'}</p>
+        : 'Choose one or more PDFs and give the operator one room code. Each file prints in the order shown in the queue.'}</p>
       {share && !isOperator && !isAudit && <div className="ws-share">
         <QRCodeSVG className="ws-qr" value={shareUrl} size={140} marginSize={3} title="Scan to join this print workspace" />
         <label htmlFor="room-link">Scan or copy the workspace link</label>
@@ -217,12 +244,17 @@ export function WorkspacePage() {
       {message && <p className="ws-notice" role="status">{message}</p>}
       <div className={'ws-grid' + (isAudit ? ' ws-audit' : isOperator ? ' ws-operator' : '')}>
         {!isAudit && !isOperator && <section className="ws-panel upload-panel">
-          <h2><Send size={19} /> Send a file</h2>
-          <form onSubmit={send}><fieldset disabled={sending}>
-            <label className="ws-file"><FileText size={26} /><span>{file ? file.name : 'Choose a PDF'}</span>
-              <small>{file ? 'Choose a different file' : 'PDF document'}</small>
-              <input ref={fileInput} type="file" name="file" accept=".pdf,application/pdf" required aria-label="Choose a PDF" onChange={e => setFile(e.target.files?.[0] ?? null)} />
+          <h2><Send size={19} /> Send PDFs</h2>
+          <form onSubmit={send} onChange={() => { requestId.current = ''; }}><fieldset disabled={sending}>
+            <label className="ws-file"><FileText size={26} /><span>{files.length ? files.length + (files.length === 1 ? ' PDF selected' : ' PDFs selected') : 'Choose PDFs'}</span>
+              <small>{files.length ? 'Choose different files' : 'Select one or more files'}</small>
+              <input ref={fileInput} type="file" name="file" multiple accept=".pdf,application/pdf" required aria-label="Choose PDFs" onChange={e => setFiles(Array.from(e.target.files || []))} />
             </label>
+            {files.length > 0 && <ol className="ws-selected-files">{files.map((file, index) => <li key={index}>{file.name}</li>)}</ol>}
+            {openRooms.length > 0 && <label className="room-picker">Send to<select value={uploadRoom} onChange={e => setTargetRoom(e.target.value)}>
+              <option value="">New room</option>
+              {openRooms.map(([head]) => <option key={head.roomId} value={head.roomId}>Room with {head.filename} ({head.roomId.slice(-6)})</option>)}
+            </select></label>}
             <div className="ws-fields">
               <label>Pages<input name="page_range" placeholder="All pages" maxLength={128} /></label>
               <label>Copies<input type="number" name="copies" defaultValue="1" min="1" max="50" required /></label>
@@ -231,38 +263,40 @@ export function WorkspacePage() {
               <label>Sides<select name="duplex"><option value="single_sided">Single-sided</option><option value="double_sided">Double-sided</option></select></label>
               <label>Paper<input readOnly value="A4" /></label>
             </div>
-            <p className="ws-hint">Leave pages blank for the whole PDF, or enter a range such as 1-3, 5.</p>
-            <button className="ws-primary ws-send" disabled={!file || sending || connected === false}><Send size={16} />{sending ? 'Sending…' : 'Send to queue'}</button>
+            <p className="ws-hint">Settings apply to every selected PDF. For different settings, send files to the same room separately. Leave Pages blank to print all pages.</p>
+            <button className="ws-primary ws-send" disabled={!files.length || sending || connected === false}><Send size={16} />{sending ? 'Sending…' : 'Send to queue'}</button>
           </fieldset></form>
         </section>}
         <section className="ws-panel queue-panel"><h2><Printer size={20} /> {isAudit ? 'Job history' : isOperator ? 'Incoming print jobs' : 'Shared queue'}</h2>
           {isAudit && <ReceiptSearch/>}
           {isOperator && <><RoomEntry open={openRoom}/>
-            {receivedJobs.length > 0 && <label className="room-picker">Opened rooms<select value={shownJobs.length ? activeJob : ''} onChange={e => {selectJob(e.target.value); setMessage('');}}>
+            {rooms.size > 0 && <label className="room-picker">Opened rooms<select value={shownJobs.length ? activeRoom : ''} onChange={e => {selectRoom(e.target.value); setMessage('');}}>
               <option value="">Select an opened room</option>
-              {receivedJobs.map(job => <option value={job.id} key={job.id}>{job.filename} ({job.id.slice(-6)})</option>)}</select></label>}</>}
-          {shownJobs.length === 0 ? <div className="ws-empty"><Inbox size={32} /><h3>{connected === undefined ? 'Connecting…' : connected ? isOperator ? 'Open a room to see its file' : 'The queue is empty' : 'Queue unavailable'}</h3>
-            {connected && <p>{isOperator ? 'Enter the code from the customer dashboard above.' : 'Your files and their room codes appear here.'}</p>}</div> :
+              {Array.from(rooms.values(), files => <option value={files[0].roomId} key={files[0].roomId}>{files[0].filename} · {files.length} {files.length === 1 ? 'file' : 'files'} ({files[0].roomId.slice(-6)})</option>)}</select></label>}</>}
+          {shownJobs.length === 0 ? <div className="ws-empty"><Inbox size={32} /><h3>{connected === undefined ? 'Connecting…' : connected ? isOperator ? 'Open a room to see its files' : 'The queue is empty' : 'Queue unavailable'}</h3>
+            {connected && <p>{isOperator ? 'Enter the code from the customer dashboard above.' : 'Your uploaded files and room code appear here.'}</p>}</div> :
             <ul className="ws-jobs">{shownJobs.map(job => {
-              const ready = job.status === 'PENDING' && Date.parse(job.expiresAt) > Date.now();
+              const expires = job.expiresAt ? Date.parse(job.expiresAt) : 0;
+              const ready = job.status === 'PENDING' && expires > Date.now();
               const status = job.status === 'PENDING' && !ready ? 'EXPIRED' : job.status;
-              return <li key={job.id}><div className="ws-job-head"><h3>{job.filename}</h3>
+              const roomSize = rooms.get(job.roomId)?.length || 1;
+              return <li key={job.id}><div className="ws-job-head"><h3>{!isAudit && roomSize > 1 && <small>File {job.position} of {roomSize} · </small>}{job.filename}</h3>
                 <span className={'ws-status ws-' + status.toLowerCase()}>{statusLabels[status] || status}{status !== 'EXPIRED' && job.purged ? ' · File expired' : ''}</span></div>
                 <p>{job.selected} of {job.pages} pages · {job.copies} {job.copies === 1 ? 'copy' : 'copies'} · {job.sheets} {job.sheets === 1 ? 'sheet' : 'sheets'}</p>
                 <p>A4 · {job.orientation} · {job.color === 'color' ? 'color' : 'black and white'} · {job.duplex === 'double_sided' ? 'double-sided' : 'single-sided'}</p>
                 {job.range !== 'all' && <p>Page range: {job.range}</p>}
-                {!isOperator && !isAudit && ready && job.canPreview && <PagePreview headers={headers} job={job}/>}
+                {!isOperator && !isAudit && (ready || status === 'WAITING') && job.canPreview && <PagePreview headers={headers} job={job}/>}
                 {ready && !isOperator && !isAudit && job.code && <CustomerRoomCode code={job.code}/>}
                 {ready && !isOperator && !isAudit && job.code && <details className="job-ticket"><summary>Show QR</summary>
-                  <QRCodeSVG value={new URL('/operator#ticket=' + job.code, location.origin).href} size={124} marginSize={3} title="Single-job release QR"/><strong>{job.code.slice(0,3)}-{job.code.slice(3)}</strong><small>Scan to fill in the room code. Valid once.</small></details>}
+                  <QRCodeSVG value={new URL('/operator#ticket=' + job.code, location.origin).href} size={124} marginSize={3} title="Print room QR"/><strong>{job.code.slice(0,3)}-{job.code.slice(3)}</strong><small>Scan once to open this room and its files.</small></details>}
                 {job.claimed && ready && <p>Received and ready for release</p>}
-                {status === 'DEMO_PRINTING' && <p role="status">Printing in progress · {Math.max(0, Math.ceil((Date.parse(job.expiresAt) - Date.now()) / 1000))}s until file expiry</p>}
+                {status === 'DEMO_PRINTING' && <p role="status">Printing in progress · {Math.max(0, Math.ceil((expires - Date.now()) / 1000))}s until file expiry</p>}
                 {status === 'DEMO_COMPLETED' && !job.receiptId && <p role="status">Finalizing cleanup and receipt…</p>}
-                {job.receiptId && <div className="receipt-notice"><p>{job.purged ? 'File expired. The station copy and key were removed.' : Date.parse(job.expiresAt) > Date.now() ? 'Operator access locked. File expires in ' + Math.ceil((Date.parse(job.expiresAt)-Date.now())/1000) + 's.' : 'Access expired. Checking cleanup...'}</p><Link to={'/receipt/' + job.receiptId}>View signed receipt &rarr;</Link>
+                {job.receiptId && <div className="receipt-notice"><p>{job.purged ? 'File expired. The station copy and key were removed.' : expires > Date.now() ? 'Operator access locked. File expires in ' + Math.ceil((expires-Date.now())/1000) + 's.' : 'Access expired. Checking cleanup...'}</p><Link to={'/receipt/' + job.receiptId}>View signed receipt &rarr;</Link>
                   <p>Receipt code <code style={{userSelect:'all',overflowWrap:'anywhere'}}>{job.receiptId}</code></p>
                   <ReceiptDownload code={job.receiptId}/></div>}
                 {isAudit && <p className="ws-audit-id">Job {job.id} · {job.purged ? 'File and key removed' : 'Cleanup pending'}</p>}
-                {ready && !isAudit && <div className="ws-job-foot"><small>Available until {new Date(job.expiresAt).toLocaleTimeString()}</small>
+                {ready && !isAudit && <div className="ws-job-foot"><small>{roomSize > 1 ? 'Start by ' + new Date(expires).toLocaleTimeString() + ' to keep this room open' : 'Available until ' + new Date(expires).toLocaleTimeString()}</small>
                   {isOperator && <button disabled={!connected || printing.includes(job.id)} title={printerConfigured === false ? 'Start a one-minute demo print' : undefined} className="ws-primary" onClick={() => print(job)}><Printer size={15} />{printing.includes(job.id) ? 'Sending…' : 'Print'}</button>}</div>}
               </li>;
             })}</ul>}

@@ -6,7 +6,7 @@ export function StationStats({jobs, history}: {jobs: {status:string; received:bo
     {name:'Expired files', value:jobs.filter(j => j.purged).length, detail:'Removed from station', icon:ShieldCheck},
     {name:'Downloads', value:0, detail:'Direct printing only', icon:FileText},
   ] : [
-    {name:'Incoming jobs', value:jobs.filter(j => j.status === 'PENDING').length, detail:'Awaiting release', icon:Inbox},
+    {name:'Incoming jobs', value:jobs.filter(j => j.status === 'PENDING' || j.status === 'WAITING').length, detail:'Awaiting release', icon:Inbox},
     {name:'Active prints', value:jobs.filter(j => ['PRINTING','SUBMITTING','DEMO_PRINTING'].includes(j.status)).length, detail:'Printer queue', icon:Printer},
     {name:'Completed jobs', value:jobs.filter(j => ['PRINTED','DEMO_COMPLETED'].includes(j.status)).length, detail:'Finished jobs', icon:FileText},
     {name:'Expired files', value:jobs.filter(j => j.purged).length, detail:'File and key removed', icon:ShieldCheck},

@@ -4,7 +4,7 @@ import { API_BASE_URL } from '../../services/api';
 
 interface PreviewProps {
   headers: Record<string, string>;
-  job: { id: string; filename: string; pages: number; expiresAt: string };
+  job: { id: string; filename: string; pages: number; expiresAt: string | null };
 }
 
 export function PagePreview({ headers, job }: PreviewProps) {
@@ -17,7 +17,7 @@ export function PagePreview({ headers, job }: PreviewProps) {
     if (!opened) return;
     const controller = new AbortController();
     let objectUrl = '';
-    const timer = window.setTimeout(() => setOpened(false), Math.max(0, Date.parse(job.expiresAt) - Date.now()));
+    const timer = job.expiresAt ? window.setTimeout(() => setOpened(false), Math.max(0, Date.parse(job.expiresAt) - Date.now())) : undefined;
 
     async function loadPage() {
       try {
