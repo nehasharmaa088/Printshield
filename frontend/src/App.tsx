@@ -12,6 +12,7 @@ import { LandingPage } from './pages/LandingPage';
 import { StationReceipt } from './pages/StationReceipt';
 import { WorkspacePage } from './pages/WorkspacePage';
 
+// Redirects root visits that include a `#room=...` hash directly into the shared workspace.
 function Home() {
   const { hash } = useLocation();
   return new URLSearchParams(hash.slice(1)).has('room')
@@ -19,11 +20,13 @@ function Home() {
     : <LandingPage />;
 }
 
+// Re-mounts WorkspacePage when switching between /workspace, /customer, /operator, /audit, or room hashes.
 function WorkspaceRoute() {
   const { pathname, hash } = useLocation();
   return <WorkspacePage key={pathname + hash} />;
 }
 
+// Floating back button shown on every sub-route except the landing page (`/`).
 function PageBackNavigation() {
   const { pathname } = useLocation();
   const navigate = useNavigate();
@@ -41,16 +44,20 @@ function PageBackNavigation() {
   </nav>;
 }
 
+/** Root router configuring public, workspace, operator, and receipt verification views. */
 export function App() {
   return <BrowserRouter><AuthProvider><PageBackNavigation/><Routes>
     <Route path="/" element={<Home />} />
+    {/* Shared workspace views differentiated by route path */}
     {['workspace', 'customer', 'operator', 'audit'].map(path =>
       <Route key={path} path={path} element={<WorkspaceRoute />} />)}
+    {/* Standalone station receipt and account routes */}
     <Route path="/receipt/:receiptId" element={<StationReceipt/>}/>
     <Route path="/profile" element={<LoginPage />} />
     <Route path="/login" element={<LoginPage />} />
     <Route path="/register" element={<RegisterPage />} />
     <Route path="/verify-receipt" element={<ReceiptVerificationPage />} />
+    {/* Role-scoped job details, receipt, and audit verification routes */}
     <Route element={<JobProvider><Outlet /></JobProvider>}>
       <Route path="/settings" element={<SettingsPage />} />
       {['customer', 'operator'].map(role => <Route key={role} path={role}>
@@ -59,6 +66,7 @@ export function App() {
         <Route path="receipt/:receiptId/verify" element={<ReceiptVerificationPage />} />
       </Route>)}
     </Route>
+    {/* Fallback to landing page for unmatched URLs */}
     <Route path="*" element={<Navigate to="/" replace />} />
   </Routes></AuthProvider></BrowserRouter>;
 }

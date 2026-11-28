@@ -31,6 +31,7 @@ interface Job {
   claimed: boolean;
 }
 
+// Resolves the 32-hex workspace token from URL hash (`#room=`), sessionStorage, or generates a new one.
 function workspaceKey() {
   const linked = new URLSearchParams(location.hash.slice(1)).get('room');
   if (linked && /^[a-f0-9]{32}$/.test(linked)) return linked;
@@ -39,6 +40,7 @@ function workspaceKey() {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
 }
 
+// Sends workspace-scoped requests using the `X-Print-Workspace` header without HTTP caching.
 async function workspaceRequest<T>(room: string, path: string, options: RequestInit = {}): Promise<T> {
   const response = await fetch(API_BASE_URL + '/workspace/jobs' + path, {
     ...options, headers: { ...options.headers, 'X-Print-Workspace': room }, cache: 'no-store',
@@ -50,6 +52,7 @@ async function workspaceRequest<T>(room: string, path: string, options: RequestI
   return response.json();
 }
 
+// Human-readable display labels for backend job lifecycle states.
 const statusLabels: Record<string, string> = {
   PENDING: 'Ready to print', SUBMITTING: 'Sending to printer', PRINTING: 'At the printer',
   DEMO_PRINTING: 'Printing in progress (demo)', DEMO_COMPLETED: 'Demo complete',
@@ -83,6 +86,7 @@ export function WorkspacePage() {
   const generation = useRef(0);
   const shareUrl = new URL('/workspace#room=' + room, location.origin).href;
 
+  // Fetch latest workspace jobs; `generation` discards out-of-order responses from slower requests.
   const refresh = useCallback(async () => {
     const current = ++generation.current;
     try {
@@ -96,6 +100,7 @@ export function WorkspacePage() {
     }
   }, [room]);
 
+  // Persist room key and poll the backend every 2 seconds for job status, print progress, and expiry updates.
   useEffect(() => {
     sessionStorage.setItem('printshield-room', room);
     let active = true;
@@ -112,6 +117,7 @@ export function WorkspacePage() {
     };
   }, [room, refresh]);
 
+  // Upload a PDF and its print settings into the shared workspace queue.
   async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!file || sending) return;
@@ -138,6 +144,7 @@ export function WorkspacePage() {
     sessionStorage.setItem('ps-open-job', id);
   }
 
+  // Redeem a customer's 6-digit room code on the operator kiosk to claim and inspect that job.
   async function openRoom(code: string) {
     const result = await workspaceRequest<{jobId:string}>(room, '/open-room', {method:'POST',
       headers:{'Content-Type':'application/json'}, body:JSON.stringify({code})});
@@ -147,6 +154,7 @@ export function WorkspacePage() {
     await refresh();
   }
 
+  // Trigger single-use print release on the station printer (or demo mode countdown when unconfigured).
   async function print(job: Job) {
     setPrinting(ids => [...ids, job.id]);
     setError('');
