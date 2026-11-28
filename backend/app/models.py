@@ -22,6 +22,7 @@ class PrintJob(Base):
 
     # Private shared web queue and printer-issued tracking ID (legacy jobs have neither).
     workspace_hash = Column(String(64), nullable=True)
+    preview_owner_hash = Column(String(64), nullable=True)
     ipp_job_id = Column(Integer, nullable=True)
     ipp_printer_uri = Column(String(512), nullable=True)
 

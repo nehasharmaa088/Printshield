@@ -2,7 +2,8 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react'
 import { Copy, FileText, Inbox, Link2, Printer, Send, ShieldCheck } from 'lucide-react';
 import { Navbar } from '../components/layout/Navbar';
 import { QRCodeSVG } from 'qrcode.react';
-import { CustomerRoomCode, PagePreview, RoomEntry } from '../components/station/OperatorRoom';
+import { CustomerRoomCode, RoomEntry } from '../components/station/OperatorRoom';
+import { PagePreview } from '../components/jobs/PagePreview';
 import { ReceiptDownload, ReceiptSearch } from '../components/station/ReceiptSearch';
 import { StationStats } from '../components/station/StationStats';
 import { StationRail } from '../components/layout/StationRail';
@@ -29,6 +30,11 @@ interface Job {
   received: boolean;
   printedHere: boolean;
   claimed: boolean;
+  canPreview: boolean;
+}
+
+function randomKey() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
 }
 
 // Resolves the 32-hex workspace token from URL hash (`#room=`), sessionStorage, or generates a new one.
@@ -37,13 +43,12 @@ function workspaceKey() {
   if (linked && /^[a-f0-9]{32}$/.test(linked)) return linked;
   const previous = sessionStorage.getItem('printshield-room');
   if (previous && /^[a-f0-9]{32}$/.test(previous)) return previous;
-  return Array.from(crypto.getRandomValues(new Uint8Array(16)), n => n.toString(16).padStart(2, '0')).join('');
+  return randomKey();
 }
 
-// Sends workspace-scoped requests using the `X-Print-Workspace` header without HTTP caching.
-async function workspaceRequest<T>(room: string, path: string, options: RequestInit = {}): Promise<T> {
+async function workspaceRequest<T>(headers: Record<string, string>, path: string, options: RequestInit = {}): Promise<T> {
   const response = await fetch(API_BASE_URL + '/workspace/jobs' + path, {
-    ...options, headers: { ...options.headers, 'X-Print-Workspace': room }, cache: 'no-store',
+    ...options, headers: { ...options.headers, ...headers }, cache: 'no-store',
   });
   if (!response.ok) {
     const data = await response.json().catch(() => ({}));
@@ -65,6 +70,16 @@ export function WorkspacePage() {
   const isOperator = pathname === '/operator';
   const fileInput = useRef<HTMLInputElement>(null);
   const [room] = useState(workspaceKey);
+  const [headers] = useState(() => {
+    const result: Record<string, string> = { 'X-Print-Workspace': room };
+    if (!isOperator && !isAudit) {
+      // The workspace link can be shared. Keep guest preview access private to this tab.
+      const key = sessionStorage.getItem('ps-preview-key') || randomKey();
+      sessionStorage.setItem('ps-preview-key', key);
+      result['X-Print-Preview-Key'] = key;
+    }
+    return result;
+  });
   useEffect(() => {
     if (new URLSearchParams(search).get('focus') === 'upload') fileInput.current?.focus();
     else if (new URLSearchParams(search).get('focus') === 'room') document.getElementById('operator-room-code')?.focus();
@@ -90,7 +105,7 @@ export function WorkspacePage() {
   const refresh = useCallback(async () => {
     const current = ++generation.current;
     try {
-      const data = await workspaceRequest<{ jobs: Job[]; printerConfigured: boolean }>(room, '');
+      const data = await workspaceRequest<{ jobs: Job[]; printerConfigured: boolean }>(headers, '');
       if (current !== generation.current) return;
       setJobs(data.jobs);
       setPrinterConfigured(data.printerConfigured);
@@ -98,7 +113,7 @@ export function WorkspacePage() {
     } catch {
       if (current === generation.current) setConnected(false);
     }
-  }, [room]);
+  }, [headers]);
 
   // Persist room key and poll the backend every 2 seconds for job status, print progress, and expiry updates.
   useEffect(() => {
@@ -126,8 +141,8 @@ export function WorkspacePage() {
     setError('');
     setMessage('');
     try {
-      const job = await workspaceRequest<Job>(room, '', { method: 'POST', body: new FormData(form) });
-      setMessage(job.filename + ' is queued. Give the operator the room code shown beside the file.');
+      const job = await workspaceRequest<Job>(headers, '', { method: 'POST', body: new FormData(form) });
+      setMessage(job.filename + ' is queued. You can preview it below and give the operator its room code.');
       setJobs(previous => [job, ...previous.filter(item => item.id !== job.id)]);
       form.reset();
       setFile(null);
@@ -146,10 +161,10 @@ export function WorkspacePage() {
 
   // Redeem a customer's 6-digit room code on the operator kiosk to claim and inspect that job.
   async function openRoom(code: string) {
-    const result = await workspaceRequest<{jobId:string}>(room, '/open-room', {method:'POST',
+    const result = await workspaceRequest<{jobId:string}>(headers, '/open-room', {method:'POST',
       headers:{'Content-Type':'application/json'}, body:JSON.stringify({code})});
     selectJob(result.jobId);
-    setMessage('Room opened. Review the document and its print settings below.');
+    setMessage('Room opened. Review the print settings below.');
     setError('');
     await refresh();
   }
@@ -160,7 +175,7 @@ export function WorkspacePage() {
     setError('');
     setMessage('');
     try {
-      const released = await workspaceRequest<Job>(room, '/' + job.id + '/print', { method: 'POST' });
+      const released = await workspaceRequest<Job>(headers, '/' + job.id + '/print', { method: 'POST' });
       setJobs(rows => rows.map(row => row.id === released.id ? released : row));
       if (released.status !== 'DEMO_PRINTING') setMessage(job.filename + ' was accepted by the printer.');
     } catch (e) {
@@ -236,10 +251,10 @@ export function WorkspacePage() {
                 <p>{job.selected} of {job.pages} pages · {job.copies} {job.copies === 1 ? 'copy' : 'copies'} · {job.sheets} {job.sheets === 1 ? 'sheet' : 'sheets'}</p>
                 <p>A4 · {job.orientation} · {job.color === 'color' ? 'color' : 'black and white'} · {job.duplex === 'double_sided' ? 'double-sided' : 'single-sided'}</p>
                 {job.range !== 'all' && <p>Page range: {job.range}</p>}
+                {!isOperator && !isAudit && ready && job.canPreview && <PagePreview headers={headers} job={job}/>}
                 {ready && !isOperator && !isAudit && job.code && <CustomerRoomCode code={job.code}/>}
                 {ready && !isOperator && !isAudit && job.code && <details className="job-ticket"><summary>Show QR</summary>
                   <QRCodeSVG value={new URL('/operator#ticket=' + job.code, location.origin).href} size={124} marginSize={3} title="Single-job release QR"/><strong>{job.code.slice(0,3)}-{job.code.slice(3)}</strong><small>Scan to fill in the room code. Valid once.</small></details>}
-                {isOperator && ready && !printing.includes(job.id) && <PagePreview key={job.id} workspace={room} job={job}/>}
                 {job.claimed && ready && <p>Received and ready for release</p>}
                 {status === 'DEMO_PRINTING' && <p role="status">Printing in progress · {Math.max(0, Math.ceil((Date.parse(job.expiresAt) - Date.now()) / 1000))}s until file expiry</p>}
                 {status === 'DEMO_COMPLETED' && !job.receiptId && <p role="status">Finalizing cleanup and receipt…</p>}

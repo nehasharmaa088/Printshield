@@ -1,6 +1,5 @@
-import { useEffect, useState, type FormEvent } from 'react';
-import { ChevronLeft, ChevronRight, Copy, DoorOpen, Eye, X } from 'lucide-react';
-import { API_BASE_URL } from '../../services/api';
+import { useState, type FormEvent } from 'react';
+import { Copy, DoorOpen } from 'lucide-react';
 
 export function CustomerRoomCode({code}: {code:string}) {
   const [notice, setNotice] = useState('');
@@ -29,38 +28,3 @@ export function RoomEntry({open}: {open: (code:string) => Promise<void>}) {
     <button className="ws-primary" disabled={busy}><DoorOpen size={17}/>{busy ? 'Opening…' : 'Open room'}</button></div>
     {error && <p role="alert" className="ws-alert">{error}</p>}</form>;
 }
-
-async function jobFile(workspace:string, id:string, path:string, signal?:AbortSignal) {
-  const result = await fetch(API_BASE_URL + '/workspace/jobs/' + encodeURIComponent(id) + path,
-    {headers:{'X-Print-Workspace':workspace},cache:'no-store',signal});
-  if (!result.ok) {
-    const detail = await result.json().catch(() => ({}));
-    throw new Error(detail.detail || 'Could not load this file.');
-  }
-  return result.blob();
-}
-
-export function PagePreview({workspace,job}: {workspace:string;job:{id:string;filename:string;pages:number;expiresAt:string}}) {
-  const [opened, setOpened] = useState(false);
-  const [page, setPage] = useState(1);
-  const [image, setImage] = useState('');
-  const [error, setError] = useState('');
-  useEffect(() => {
-    if (!opened) return;
-    const controller = new AbortController();
-    let objectUrl = '';
-    setImage(''); setError('');
-    const timer = window.setTimeout(() => setOpened(false), Math.max(0, Date.parse(job.expiresAt) - Date.now()));
-    jobFile(workspace,job.id,'/preview?page=' + page,controller.signal).then(blob => {
-      if (controller.signal.aborted) return;
-      objectUrl = URL.createObjectURL(blob); setImage(objectUrl);
-    }).catch(e => { if (!controller.signal.aborted) setError(e.message); });
-    return () => {clearTimeout(timer); controller.abort(); if (objectUrl) URL.revokeObjectURL(objectUrl);};
-  }, [workspace,job.id,job.expiresAt,opened,page]);
-  return <div className="job-preview"><button type="button" className="ws-secondary" aria-expanded={opened} onClick={() => {setImage(''); setOpened(!opened);}}>
-    {opened ? <X size={16}/> : <Eye size={16}/>}{opened ? 'Close preview' : 'Preview PDF'}</button>
-    {opened && <div className="preview-sheet"><div className="preview-controls"><button className="ws-secondary" disabled={page === 1} aria-label="Previous page" onClick={() => {setImage('');setPage(page-1);}}><ChevronLeft size={16}/></button>
-    <span>Page {page} of {job.pages}</span><button className="ws-secondary" disabled={page >= job.pages} aria-label="Next page" onClick={() => {setImage('');setPage(page+1);}}><ChevronRight size={16}/></button></div>
-    {error ? <p role="alert">{error}</p> : image ? <img alt={job.filename + ', page ' + page} src={image}/> : <p role="status">Loading preview…</p>}</div>}</div>;
-}
-

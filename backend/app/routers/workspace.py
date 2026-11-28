@@ -43,11 +43,24 @@ def visible(db, workspace, user):
     return db.query(PrintJob).filter(or_(PrintJob.workspace_hash == workspace, PrintJob.job_id.in_(shared)))
 
 
-def summary(job, ticket=None, receipt=None, workspace=None, user=None):
+def preview_owner_hash(x_print_preview_key: str | None = Header(None, pattern=r"^[a-f0-9]{32}$")):
+    return hashlib.sha256(x_print_preview_key.encode()).hexdigest() if x_print_preview_key else None
+
+
+def owns_preview(job, ticket, workspace, user, preview_owner):
+    if ticket and ticket.owner_account:
+        return user is not None and ticket.owner_account == user.id
+    return (job.workspace_hash == workspace and preview_owner is not None
+            and job.preview_owner_hash == preview_owner)
+
+
+def summary(job, ticket=None, receipt=None, workspace=None, user=None, preview_owner=None):
     status = job.job_status
     if status == "PENDING" and job.expires_at <= datetime.utcnow():
         status = "EXPIRED"
     return {
+        "canPreview": (status == "PENDING" and job.cleanup_status == "PENDING"
+                       and owns_preview(job, ticket, workspace, user, preview_owner)),
         "code": ticket.pin if ticket and status == "PENDING" and (job.workspace_hash == workspace or (user and ticket.owner_account == user.id)) else None,
         "receiptId": receipt.receipt_id if receipt else None,
         "received": bool(ticket and (ticket.receiver == workspace or (user and ticket.receiver_account == user.id))),
@@ -63,10 +76,11 @@ def summary(job, ticket=None, receipt=None, workspace=None, user=None):
 
 
 @router.get("/jobs")
-def list_jobs(workspace=Depends(room), user=Depends(current_account), db: Session = Depends(get_workspace_db)):
+def list_jobs(workspace=Depends(room), user=Depends(current_account), preview_owner=Depends(preview_owner_hash),
+              db: Session = Depends(get_workspace_db)):
     jobs = visible(db, workspace, user).outerjoin(JobHandoff, JobHandoff.job_id == PrintJob.job_id).outerjoin(
         DigitalReceipt, DigitalReceipt.job_id == PrintJob.job_id).add_entity(JobHandoff).add_entity(DigitalReceipt)
-    return {"jobs": [summary(job, ticket, receipt, workspace, user)
+    return {"jobs": [summary(job, ticket, receipt, workspace, user, preview_owner)
                      for job, ticket, receipt in jobs.order_by(PrintJob.upload_timestamp.desc())],
             "printerConfigured": bool(settings.PRINTER_URI)}
 
@@ -124,8 +138,10 @@ def check_preview(job):
 
 @router.get("/jobs/{job_id}/preview")
 def preview_page(job_id: str, page: int = Query(1, ge=1), workspace=Depends(room), user=Depends(current_account),
-                 db: Session = Depends(get_workspace_db)):
-    job = received_job(db, job_id, workspace, user)
+                 preview_owner=Depends(preview_owner_hash), db: Session = Depends(get_workspace_db)):
+    job = db.get(PrintJob, job_id)
+    if not job or not owns_preview(job, db.get(JobHandoff, job_id), workspace, user, preview_owner):
+        raise HTTPException(404, "Preview unavailable for this job.")
     check_preview(job)
     if page > job.total_document_pages:
         raise HTTPException(404, "Page outside this document.")
@@ -161,7 +177,8 @@ def send_job(
     orientation: Literal["portrait", "landscape"] = Form("portrait"),
     color: Literal["black_and_white", "color"] = Form("black_and_white"),
     duplex: Literal["single_sided", "double_sided"] = Form("single_sided"),
-    workspace=Depends(room), user=Depends(current_account), db: Session = Depends(get_workspace_db),
+    workspace=Depends(room), user=Depends(current_account), preview_owner=Depends(preview_owner_hash),
+    db: Session = Depends(get_workspace_db),
 ):
     document = file.file.read(settings.MAX_FILE_SIZE_BYTES + 1)
     validate_pdf_content(document, file.filename or "")
@@ -180,6 +197,7 @@ def send_job(
     now = datetime.utcnow()
     job = PrintJob(
         job_id=f"PS-{uuid4().hex}", workspace_hash=workspace, customer_id="workspace",
+        preview_owner_hash=None if user else preview_owner,
         key_id=f"KEY-{uuid4().hex}", release_pin="", original_filename=sanitize_filename(file.filename),
         document_hash=calculate_sha256(document), file_size=len(document), configured_at=now,
         total_document_pages=count, page_count=count, selected_pages_count=selected,
@@ -211,7 +229,7 @@ def send_job(
         for path in (settings.STORAGE_DIR / f"{job.job_id}.enc", settings.KEYS_DIR / f"{job.key_id}.key"):
             cleanup_service.secure_wipe_file(path)
         raise
-    return summary(job, ticket, workspace=workspace, user=user)
+    return summary(job, ticket, workspace=workspace, user=user, preview_owner=preview_owner)
 
 
 @router.post("/jobs/{job_id}/print")

@@ -39,7 +39,11 @@ export function AuthProvider({children}: {children: ReactNode}) {
 
   // Clear backend session cookie and ephemeral workspace keys stored in sessionStorage.
   async function logout() {
-    await accountRequest('/logout', {}); sessionStorage.removeItem('printshield-room'); sessionStorage.removeItem('ps-open-job'); setUser(null);
+    await accountRequest('/logout', {});
+    sessionStorage.removeItem('printshield-room');
+    sessionStorage.removeItem('ps-open-job');
+    sessionStorage.removeItem('ps-preview-key');
+    setUser(null);
   }
   return <Context.Provider value={{user, role, isAuthenticated: !!user, providers, authenticate, logout, switchRole}}>{children}</Context.Provider>;
 }

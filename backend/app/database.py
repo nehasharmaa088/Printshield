@@ -29,6 +29,7 @@ def ensure_schema_migrations(engine):
             columns_to_add = [
                 ("total_document_pages", "INTEGER DEFAULT 1 NOT NULL"),
                 ("workspace_hash", "VARCHAR(64)"),
+                ("preview_owner_hash", "VARCHAR(64)"),
                 ("ipp_job_id", "INTEGER"),
                 ("ipp_printer_uri", "VARCHAR(512)"),
                 ("copies", "INTEGER DEFAULT 1 NOT NULL"),
