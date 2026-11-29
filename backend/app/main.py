@@ -93,7 +93,7 @@ app = FastAPI(
     redoc_url="/redoc"
 )
 
-# CORS configuration to allow local Vite frontend access
+# CORS configuration: local Vite dev origins plus deployed frontends via CORS_ORIGINS
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -103,6 +103,7 @@ app.add_middleware(
         "http://127.0.0.1:4173",
         "http://localhost:3000",
         "http://127.0.0.1:3000",
+        *(origin.strip() for origin in settings.CORS_ORIGINS.split(",") if origin.strip()),
     ],
     allow_credentials=True,
     allow_methods=["*"],

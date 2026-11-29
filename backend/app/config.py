@@ -15,6 +15,9 @@ class Settings:
     API_HOST: str = os.getenv("API_HOST", "127.0.0.1")
     API_PORT: int = int(os.getenv("API_PORT", "8000"))
 
+    # Comma-separated extra CORS origins for deployed frontends (e.g. https://app.vercel.app)
+    CORS_ORIGINS: str = os.getenv("CORS_ORIGINS", "")
+
     # Database
     DATABASE_URL: str = os.getenv("DATABASE_URL", f"sqlite:///{BASE_DIR / 'printshield.db'}")
 
