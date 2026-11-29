@@ -66,3 +66,11 @@
 
 .ws-operator { grid-template-columns:minmax(0,1.15fr) minmax(0,.85fr); }
 @media (max-width:750px){ .ws-operator { grid-template-columns:1fr; } }
+.ws-expiry-box { display: grid; gap: 10px; margin: 16px 0 12px; padding: 14px; border: 1px solid #353447; border-radius: 9px; background: rgba(255, 255, 255, 0.02); }
+.ws-expiry-head { display: grid; gap: 3px; }
+.ws-expiry-head label { display: inline-flex; align-items: center; gap: 6px; }
+.ws-expiry-presets { display: flex; flex-wrap: wrap; gap: 8px; }
+.ws-expiry-presets button { min-width: 78px; }
+.ws-expiry-custom { display: grid; gap: 6px; max-width: 240px; }
+.ws-expiry-active { margin: 12px 0; }
+[data-theme=light] .ws-expiry-box { border-color: #c7d3df; background: #f8fafc; }

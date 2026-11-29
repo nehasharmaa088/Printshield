@@ -10,7 +10,7 @@ from uuid import uuid4
 from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, UploadFile, Request, Response, Query
 from pydantic import BaseModel, Field
 from pypdf import PdfReader
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased
 
@@ -54,9 +54,18 @@ def owns_preview(job, ticket, workspace, user, preview_owner):
             and job.preview_owner_hash == preview_owner)
 
 
+MIN_ROOM_EXPIRY_MINUTES = 1
+MAX_ROOM_EXPIRY_MINUTES = 24 * 60
+
+
 def summary(job, ticket=None, receipt=None, workspace=None, user=None, preview_owner=None):
+    now = datetime.utcnow()
     status = job.job_status
-    if status == "PENDING" and job.expires_at <= datetime.utcnow():
+    if status == "PENDING" and (
+        job.expires_at <= now or (job.room_expires_at is not None and job.room_expires_at <= now)
+    ):
+        status = "EXPIRED"
+    elif status == "WAITING" and job.room_expires_at is not None and job.room_expires_at <= now:
         status = "EXPIRED"
     owner = owns_preview(job, ticket, workspace, user, preview_owner)
     return {
@@ -76,6 +85,7 @@ def summary(job, ticket=None, receipt=None, workspace=None, user=None, preview_o
         "range": job.page_range, "copies": job.copies, "orientation": job.orientation,
         "duplex": job.duplex, "color": job.color_mode, "sheets": job.total_sheets,
         "expiresAt": job.expires_at.replace(tzinfo=timezone.utc) if job.expires_at else None,
+        "roomExpiresAt": job.room_expires_at.replace(tzinfo=timezone.utc) if job.room_expires_at else None,
         "purged": job.cleanup_status == "COMPLETED",
     }
 
@@ -110,7 +120,11 @@ def open_room(data: ReleaseCode, request: Request, workspace=Depends(room), user
 def claim_job(code, request, workspace, user, db, allow_sender):
     throttle(("redeem", request.client.host), 20)
     now = datetime.utcnow()
-    pending = db.query(PrintJob.job_id).filter(PrintJob.job_status == "PENDING", PrintJob.expires_at > now)
+    pending = db.query(PrintJob.job_id).filter(
+        PrintJob.job_status == "PENDING",
+        PrintJob.expires_at > now,
+        or_(PrintJob.room_expires_at.is_(None), PrintJob.room_expires_at > now),
+    )
     if not allow_sender:
         pending = pending.filter(PrintJob.workspace_hash != workspace)
     ticket = db.query(JobHandoff).filter(JobHandoff.pin == code, JobHandoff.job_id.in_(pending))
@@ -142,8 +156,10 @@ def received_job(db, job_id, workspace, user):
 
 
 def check_preview(job):
+    now = datetime.utcnow()
     if (job.job_status not in ("PENDING", "WAITING") or job.cleanup_status != "PENDING"
-            or (job.expires_at is not None and job.expires_at <= datetime.utcnow())):
+            or (job.expires_at is not None and job.expires_at <= now)
+            or (job.room_expires_at is not None and job.room_expires_at <= now)):
         raise HTTPException(410, "The preview has closed because this file was released or expired.")
 
 
@@ -233,14 +249,18 @@ def lock_open_room(db, room_id, workspace, user, preview_owner):
     ticket = db.get(JobHandoff, room_id)
     if not head or head.room_id != room_id or not ticket or not owns_preview(head, ticket, workspace, user, preview_owner):
         raise HTTPException(404, "Print room unavailable.")
+    now = datetime.utcnow()
     members = db.query(PrintJob).filter_by(room_id=room_id)
-    closed = members.filter(or_(PrintJob.job_status.in_(("EXPIRED", "UNCONFIRMED")),
-                                (PrintJob.job_status == "PENDING") & (PrintJob.expires_at <= datetime.utcnow()))).first()
+    closed = members.filter(or_(
+        PrintJob.job_status.in_(("EXPIRED", "UNCONFIRMED")),
+        (PrintJob.job_status == "PENDING") & (PrintJob.expires_at <= now),
+        PrintJob.room_expires_at.is_not(None) & (PrintJob.room_expires_at <= now),
+    )).first()
     active = members.filter(PrintJob.job_status.in_(("WAITING", "PENDING", "SUBMITTING", "PRINTING", "DEMO_PRINTING"))).first()
     if closed or not active:
         raise HTTPException(409, "This room has closed. Choose New room to send more files.")
     last = members.order_by(PrintJob.room_position.desc()).first()
-    return ticket, last.room_position + 1
+    return ticket, last.room_position + 1, head.room_expires_at
 
 
 @router.post("/jobs", status_code=201)
@@ -251,6 +271,7 @@ def send_job(
     orientation: Literal["portrait", "landscape"] = Form("portrait"),
     color: Literal["black_and_white", "color"] = Form("black_and_white"),
     duplex: Literal["single_sided", "double_sided"] = Form("single_sided"),
+    expiry_minutes: int | None = Form(None, ge=MIN_ROOM_EXPIRY_MINUTES, le=MAX_ROOM_EXPIRY_MINUTES),
     workspace=Depends(room), user=Depends(current_account), preview_owner=Depends(preview_owner_hash),
     db: Session = Depends(get_workspace_db),
 ):
@@ -265,6 +286,12 @@ def send_job(
         if existing:
             return upload_summary(existing)
 
+    if not room_id and expiry_minutes is None:
+        raise HTTPException(
+            422,
+            f"Choose a room expiry time between {MIN_ROOM_EXPIRY_MINUTES} and {MAX_ROOM_EXPIRY_MINUTES} minutes.",
+        )
+
     jobs = []
     try:
         for upload in file:
@@ -277,11 +304,12 @@ def send_job(
         first = jobs[0]
         first.upload_request = request_key
         if room_id:
-            head_ticket, position = lock_open_room(db, room_id, workspace, user, preview_owner)
+            head_ticket, position, room_deadline = lock_open_room(db, room_id, workspace, user, preview_owner)
         else:
             room_id, position = first.job_id, 1
+            room_deadline = datetime.utcnow() + timedelta(minutes=expiry_minutes)
             first.job_status = "PENDING"
-            first.expires_at = datetime.utcnow() + timedelta(minutes=settings.JOB_EXPIRATION_DEFAULT_MINUTES)
+            first.expires_at = room_deadline
             # Establish a write transaction before the PIN-allocation savepoint.
             first.room_id, first.room_position = room_id, position
             db.add(first)
@@ -289,7 +317,7 @@ def send_job(
             head_ticket = new_room_ticket(db, first.job_id, owner_account)
 
         for index, job in enumerate(jobs, position):
-            job.room_id, job.room_position = room_id, index
+            job.room_id, job.room_position, job.room_expires_at = room_id, index, room_deadline
             db.add(job)
             if job.job_id != room_id:
                 if not head_ticket.owner_account:
@@ -320,7 +348,9 @@ def print_job(job_id: str, workspace=Depends(room), user=Depends(current_account
         received_job(db, job_id, workspace, user)
     if job.job_status == "WAITING":
         raise HTTPException(409, "This file is waiting for its turn in the room.")
-    if job.expires_at <= datetime.utcnow() or job.cleanup_status == "COMPLETED":
+    now = datetime.utcnow()
+    if (job.expires_at <= now or (job.room_expires_at is not None and job.room_expires_at <= now)
+            or job.cleanup_status == "COMPLETED"):
         raise HTTPException(410, "This file has expired.")
     if job.job_status != "PENDING":
         raise HTTPException(409, "This job has already been released.")
@@ -334,7 +364,11 @@ def print_job(job_id: str, workspace=Depends(room), user=Depends(current_account
             raise HTTPException(503, "Check the printer connection and its support for these settings.") from exc
 
     # The conditional write grants the right to submit to exactly one request.
-    claimed = query.filter(PrintJob.job_status == "PENDING", PrintJob.expires_at > datetime.utcnow()).update(
+    claimed = query.filter(
+        PrintJob.job_status == "PENDING",
+        PrintJob.expires_at > now,
+        or_(PrintJob.room_expires_at.is_(None), PrintJob.room_expires_at > now),
+    ).update(
         {"job_status": "SUBMITTING", "ipp_printer_uri": uri}, synchronize_session=False
     )
     db.commit()
@@ -391,6 +425,7 @@ def refresh_workspace_jobs(db, now=None):
         or_(PrintJob.ipp_job_id.is_not(None), PrintJob.job_status == "DEMO_COMPLETED")
         & ~PrintJob.job_id.in_(db.query(DigitalReceipt.job_id)),
         (PrintJob.expires_at <= now) & (PrintJob.cleanup_status != "COMPLETED"),
+        PrintJob.job_status.in_(("PENDING", "WAITING")) & PrintJob.room_expires_at.is_not(None) & (PrintJob.room_expires_at <= now),
         PrintJob.job_status.in_(["PRINTED", "PRINT_FAILED", "UNCONFIRMED"]) & (PrintJob.cleanup_status != "COMPLETED"),
     )).all()
     for job in jobs:
@@ -408,19 +443,31 @@ def refresh_workspace_jobs(db, now=None):
                     job.job_status = "UNCONFIRMED"
             elif job.job_status == "DEMO_PRINTING" and job.expires_at <= now:
                 job.job_status = "DEMO_COMPLETED"
-            elif job.job_status == "PENDING" and job.expires_at <= now:
+            elif job.job_status == "PENDING" and (
+                job.expires_at <= now or (job.room_expires_at is not None and job.room_expires_at <= now)
+            ):
                 # A print request may have claimed this job since the sweep began.
                 changed = db.query(PrintJob).filter_by(job_id=job.job_id, job_status="PENDING").update(
                     {"job_status": "EXPIRED"}, synchronize_session=False)
                 db.commit()
                 if not changed:
                     continue
+            elif job.job_status == "WAITING" and job.room_expires_at is not None and job.room_expires_at <= now:
+                changed = db.query(PrintJob).filter_by(job_id=job.job_id, job_status="WAITING").update(
+                    {"job_status": "EXPIRED", "expires_at": now}, synchronize_session=False)
+                db.commit()
+                if not changed:
+                    continue
+                db.refresh(job)
             elif job.job_status == "SUBMITTING":
                 # Allow an in-flight printer request to finish before crash recovery.
                 if now < job.expires_at + timedelta(minutes=1):
                     continue
                 job.job_status = "UNCONFIRMED"
-            if job.cleanup_status != "COMPLETED" and (job.job_status in ("PRINT_FAILED", "UNCONFIRMED") or job.expires_at <= now):
+            if job.cleanup_status != "COMPLETED" and (
+                job.job_status in ("EXPIRED", "PRINT_FAILED", "UNCONFIRMED")
+                or (job.expires_at is not None and job.expires_at <= now)
+            ):
                 ticket = db.get(JobHandoff, job.job_id)
                 if ticket:
                     ticket.pin = None
@@ -436,15 +483,21 @@ def refresh_workspace_jobs(db, now=None):
     waiting = db.query(PrintJob).filter_by(job_status="WAITING")
     if waiting.first() is None:
         return
-    # Stop the whole room if it was abandoned or the printer lost track of a file.
+    # Stop the whole room if it was abandoned, its deadline elapsed, or the printer lost track of a file.
     sibling = aliased(PrintJob)
     same_room = select(sibling.job_id).where(sibling.room_id == PrintJob.room_id).correlate(PrintJob)
-    waiting.filter(same_room.where(sibling.job_status.in_(("EXPIRED", "UNCONFIRMED"))).exists()).update(
-        {"job_status": "EXPIRED", "expires_at": now}, synchronize_session=False)
-    # Only the immediate successor receives a fresh release window. This also recovers after restart.
+    waiting.filter(or_(
+        same_room.where(sibling.job_status.in_(("EXPIRED", "UNCONFIRMED"))).exists(),
+        PrintJob.room_expires_at.is_not(None) & (PrintJob.room_expires_at <= now),
+    )).update({"job_status": "EXPIRED", "expires_at": now}, synchronize_session=False)
+    # Only the immediate successor receives the remaining room window (or default fallback for legacy jobs).
     previous_finished = same_room.where(sibling.room_position == PrintJob.room_position - 1,
                                         sibling.job_status.in_(("PRINTED", "DEMO_COMPLETED", "PRINT_FAILED")))
+    default_deadline = now + timedelta(minutes=settings.JOB_EXPIRATION_DEFAULT_MINUTES)
     waiting.filter(previous_finished.exists()).update(
-        {"job_status": "PENDING", "expires_at": now + timedelta(minutes=settings.JOB_EXPIRATION_DEFAULT_MINUTES)},
+        {
+            "job_status": "PENDING",
+            "expires_at": func.coalesce(PrintJob.room_expires_at, default_deadline),
+        },
         synchronize_session=False)
     db.commit()

@@ -46,6 +46,7 @@ def ensure_schema_migrations(engine):
                 ("rate_per_page", "FLOAT DEFAULT 0.15 NOT NULL"),
                 ("total_cost", "FLOAT DEFAULT 0.15 NOT NULL"),
                 ("expires_at", "DATETIME"),
+                ("room_expires_at", "DATETIME"),
                 ("configured_at", "DATETIME"),
                 ("station_id", "VARCHAR(64) DEFAULT 'TERM-CYBERHUB-04' NOT NULL"),
                 ("printer_id", "VARCHAR(64) DEFAULT 'prt-01'"),

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
-import { Copy, FileText, Inbox, Link2, Printer, Send, ShieldCheck } from 'lucide-react';
+import { Clock, Copy, FileText, Inbox, Link2, Printer, Send, ShieldCheck } from 'lucide-react';
 import { Navbar } from '../components/layout/Navbar';
 import { QRCodeSVG } from 'qrcode.react';
 import { CustomerRoomCode, RoomEntry } from '../components/station/OperatorRoom';
@@ -27,6 +27,7 @@ interface Job {
   color: string;
   duplex: string;
   expiresAt: string | null;
+  roomExpiresAt: string | null;
   purged: boolean;
   code: string | null;
   receiptId: string | null;
@@ -60,12 +61,29 @@ async function workspaceRequest<T>(headers: Record<string, string>, path: string
   return response.json();
 }
 
+const EXPIRY_PRESETS = [
+  { minutes: 5, label: '5 min' },
+  { minutes: 15, label: '15 min' },
+  { minutes: 30, label: '30 min' },
+  { minutes: 60, label: '1 hour' },
+] as const;
+
 // Human-readable display labels for backend job lifecycle states.
 const statusLabels: Record<string, string> = {
   WAITING: 'Waiting in room', PENDING: 'Ready to print', SUBMITTING: 'Sending to printer', PRINTING: 'At the printer',
   DEMO_PRINTING: 'Printing in progress (demo)', DEMO_COMPLETED: 'Demo complete',
   PRINTED: 'Printed', PRINT_FAILED: 'Print failed', EXPIRED: 'Expired', UNCONFIRMED: 'Check printer',
 };
+
+function formatRemaining(ms: number) {
+  const totalSeconds = Math.max(0, Math.ceil(ms / 1000));
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  if (hours > 0) return `${hours}h ${minutes}m`;
+  if (minutes > 0) return `${minutes}m ${seconds}s`;
+  return `${seconds}s`;
+}
 
 function groupRooms(jobs: Job[]) {
   const rooms = new Map<string, Job[]>();
@@ -100,15 +118,19 @@ export function WorkspacePage() {
     else window.scrollTo(0, 0);
   }, [pathname, search]);
   const [jobs, setJobs] = useState<Job[]>([]);
+  const [now, setNow] = useState(() => Date.now());
   const [activeRoom, setActiveRoom] = useState(() => sessionStorage.getItem('ps-open-job') || '');
   const receivedJobs = jobs.filter(job => job.received);
   const rooms = groupRooms(isOperator ? receivedJobs : jobs);
   const shownJobs = isOperator ? rooms.get(activeRoom) || [] : isAudit ? jobs : Array.from(rooms.values()).flat();
   const openRooms = Array.from(rooms.values()).filter(files => files.some(job => job.ownRoom &&
-    ['WAITING', 'PENDING', 'SUBMITTING', 'PRINTING', 'DEMO_PRINTING'].includes(job.status)));
+    ['WAITING', 'PENDING', 'SUBMITTING', 'PRINTING', 'DEMO_PRINTING'].includes(job.status) &&
+    (!job.roomExpiresAt || Date.parse(job.roomExpiresAt) > now)));
   const [targetRoom, setTargetRoom] = useState<string | null>(null);
   const uploadRoom = targetRoom === null ? openRooms[0]?.[0].roomId || '' :
     openRooms.some(([head]) => head.roomId === targetRoom) ? targetRoom : '';
+  const activeUploadRoom = openRooms.find(([head]) => head.roomId === uploadRoom);
+  const selectedRoomDeadline = activeUploadRoom?.[0]?.roomExpiresAt || activeUploadRoom?.[0]?.expiresAt || null;
   const [printerConfigured, setPrinterConfigured] = useState<boolean>();
   const [connected, setConnected] = useState<boolean>();
   const [sending, setSending] = useState(false);
@@ -116,6 +138,11 @@ export function WorkspacePage() {
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
   const [files, setFiles] = useState<File[]>([]);
+  const [expiryChoice, setExpiryChoice] = useState<number | 'custom' | null>(null);
+  const [customMinutes, setCustomMinutes] = useState('');
+  const parsedCustom = /^\d+$/.test(customMinutes.trim()) ? Number(customMinutes.trim()) : NaN;
+  const validCustom = Number.isInteger(parsedCustom) && parsedCustom >= 1 && parsedCustom <= 1440;
+  const selectedExpiryMinutes = expiryChoice === 'custom' ? (validCustom ? parsedCustom : null) : expiryChoice;
   const requestId = useRef('');
   const [share, setShare] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -135,6 +162,15 @@ export function WorkspacePage() {
       if (current === generation.current) setConnected(false);
     }
   }, [headers]);
+
+  useEffect(() => {
+    const hasCountdown = jobs.some(job =>
+      ['WAITING', 'PENDING', 'PRINTING', 'DEMO_PRINTING'].includes(job.status) ||
+      (job.expiresAt && Date.parse(job.expiresAt) > Date.now()));
+    if (!hasCountdown) return;
+    const interval = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(interval);
+  }, [jobs]);
 
   // Persist room key and poll the backend every 2 seconds for job status, print progress, and expiry updates.
   useEffect(() => {
@@ -157,9 +193,14 @@ export function WorkspacePage() {
   async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!files.length || sending) return;
+    if (!uploadRoom && selectedExpiryMinutes === null) {
+      setError('Choose how long this room should stay open (1 to 1440 minutes).');
+      return;
+    }
     const form = event.currentTarget;
     const body = new FormData(form);
     if (uploadRoom) body.set('room_id', uploadRoom);
+    else body.set('expiry_minutes', String(selectedExpiryMinutes));
     requestId.current ||= randomKey();
     body.set('request_id', requestId.current);
     setSending(true);
@@ -172,6 +213,8 @@ export function WorkspacePage() {
       setTargetRoom(job.roomId);
       form.reset();
       setFiles([]);
+      setExpiryChoice(null);
+      setCustomMinutes('');
       requestId.current = '';
       await refresh();
     } catch (e) {
@@ -239,7 +282,7 @@ export function WorkspacePage() {
           }}><Copy size={15} />{copied ? 'Copied' : 'Copy link'}</button></div>
       </div>}
       {connected === false && <p className="ws-alert" role="alert">Connection lost. Reconnecting to the print service…</p>}
-      {printerConfigured === false && !isAudit && <p className="ws-notice">Demo mode · {isOperator ? 'Select Print to start the one-minute demo.' : 'Once the operator starts printing, your file expires in one minute.'}</p>}
+      {printerConfigured === false && !isAudit && <p className="ws-notice">Demo mode · {isOperator ? 'Select Print to simulate a 1-minute print for that file; the room stays open until its expiry time.' : 'Each printed file completes and purges 1 minute after Print starts; your room stays open until its expiry time.'}</p>}
       {error && <p className="ws-alert" role="alert">{error}</p>}
       {message && <p className="ws-notice" role="status">{message}</p>}
       <div className={'ws-grid' + (isAudit ? ' ws-audit' : isOperator ? ' ws-operator' : '')}>
@@ -263,8 +306,58 @@ export function WorkspacePage() {
               <label>Sides<select name="duplex"><option value="single_sided">Single-sided</option><option value="double_sided">Double-sided</option></select></label>
               <label>Paper<input readOnly value="A4" /></label>
             </div>
+            {!uploadRoom ? <div className="ws-expiry-box">
+              <div className="ws-expiry-head">
+                <label id="room-expiry-label"><Clock size={14} /> Room expiry time (required)</label>
+                <small className="ws-hint">Set your comfortable time limit based on the files to print.</small>
+              </div>
+              <div className="ws-expiry-presets" role="group" aria-labelledby="room-expiry-label">
+                {EXPIRY_PRESETS.map(preset => (
+                  <button
+                    key={preset.minutes}
+                    type="button"
+                    className={expiryChoice === preset.minutes ? 'ws-primary' : 'ws-secondary'}
+                    aria-pressed={expiryChoice === preset.minutes}
+                    onClick={() => { setExpiryChoice(preset.minutes); requestId.current = ''; }}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+                <button
+                  type="button"
+                  className={expiryChoice === 'custom' ? 'ws-primary' : 'ws-secondary'}
+                  aria-pressed={expiryChoice === 'custom'}
+                  onClick={() => { setExpiryChoice('custom'); requestId.current = ''; }}
+                >
+                  Custom
+                </button>
+              </div>
+              {expiryChoice === 'custom' && (
+                <label className="ws-expiry-custom">
+                  Custom time (minutes, 1–1440)
+                  <input
+                    type="number"
+                    min={1}
+                    max={1440}
+                    step={1}
+                    required
+                    inputMode="numeric"
+                    placeholder="e.g. 20"
+                    value={customMinutes}
+                    onChange={e => { setCustomMinutes(e.target.value); requestId.current = ''; }}
+                  />
+                </label>
+              )}
+              <p className="ws-hint">
+                {selectedExpiryMinutes !== null
+                  ? `This room and all its unprinted files will expire ${selectedExpiryMinutes} ${selectedExpiryMinutes === 1 ? 'minute' : 'minutes'} after creation.`
+                  : expiryChoice === 'custom' && customMinutes.trim() !== ''
+                    ? 'Enter a whole number between 1 and 1440 minutes (up to 24 hours).'
+                    : 'Choose a preset or enter custom minutes to continue.'}
+              </p>
+            </div> : <p className="ws-hint ws-expiry-active">Adding to existing room{selectedRoomDeadline ? ` · expires at ${new Date(selectedRoomDeadline).toLocaleTimeString()}` : ''}.</p>}
             <p className="ws-hint">Settings apply to every selected PDF. For different settings, send files to the same room separately. Leave Pages blank to print all pages.</p>
-            <button className="ws-primary ws-send" disabled={!files.length || sending || connected === false}><Send size={16} />{sending ? 'Sending…' : 'Send to queue'}</button>
+            <button className="ws-primary ws-send" disabled={!files.length || sending || connected === false || (!uploadRoom && selectedExpiryMinutes === null)}><Send size={16} />{sending ? 'Sending…' : 'Send to queue'}</button>
           </fieldset></form>
         </section>}
         <section className="ws-panel queue-panel"><h2><Printer size={20} /> {isAudit ? 'Job history' : isOperator ? 'Incoming print jobs' : 'Shared queue'}</h2>
@@ -277,8 +370,11 @@ export function WorkspacePage() {
             {connected && <p>{isOperator ? 'Enter the code from the customer dashboard above.' : 'Your uploaded files and room code appear here.'}</p>}</div> :
             <ul className="ws-jobs">{shownJobs.map(job => {
               const expires = job.expiresAt ? Date.parse(job.expiresAt) : 0;
-              const ready = job.status === 'PENDING' && expires > Date.now();
-              const status = job.status === 'PENDING' && !ready ? 'EXPIRED' : job.status;
+              const roomExpires = job.roomExpiresAt ? Date.parse(job.roomExpiresAt) : expires;
+              const ready = job.status === 'PENDING' && expires > now && (!job.roomExpiresAt || roomExpires > now);
+              const status = (job.status === 'PENDING' && !ready) || (job.status === 'WAITING' && job.roomExpiresAt && roomExpires <= now)
+                ? 'EXPIRED'
+                : job.status;
               const roomSize = rooms.get(job.roomId)?.length || 1;
               return <li key={job.id}><div className="ws-job-head"><h3>{!isAudit && roomSize > 1 && <small>File {job.position} of {roomSize} · </small>}{job.filename}</h3>
                 <span className={'ws-status ws-' + status.toLowerCase()}>{statusLabels[status] || status}{status !== 'EXPIRED' && job.purged ? ' · File expired' : ''}</span></div>
@@ -290,13 +386,15 @@ export function WorkspacePage() {
                 {ready && !isOperator && !isAudit && job.code && <details className="job-ticket"><summary>Show QR</summary>
                   <QRCodeSVG value={new URL('/operator#ticket=' + job.code, location.origin).href} size={124} marginSize={3} title="Print room QR"/><strong>{job.code.slice(0,3)}-{job.code.slice(3)}</strong><small>Scan once to open this room and its files.</small></details>}
                 {job.claimed && ready && <p>Received and ready for release</p>}
-                {status === 'DEMO_PRINTING' && <p role="status">Printing in progress · {Math.max(0, Math.ceil((expires - Date.now()) / 1000))}s until file expiry</p>}
+                {status === 'DEMO_PRINTING' && <p role="status">Demo print finishes in {formatRemaining(expires - now)} (this file purges after printing){job.roomExpiresAt ? ` · Room expires in ${formatRemaining(roomExpires - now)} (at ${new Date(roomExpires).toLocaleTimeString()})` : ''}</p>}
+                {status === 'PRINTING' && job.roomExpiresAt && <p role="status">Printing in progress · Room expires in {formatRemaining(roomExpires - now)} (at {new Date(roomExpires).toLocaleTimeString()})</p>}
                 {status === 'DEMO_COMPLETED' && !job.receiptId && <p role="status">Finalizing cleanup and receipt…</p>}
-                {job.receiptId && <div className="receipt-notice"><p>{job.purged ? 'File expired. The station copy and key were removed.' : expires > Date.now() ? 'Operator access locked. File expires in ' + Math.ceil((expires-Date.now())/1000) + 's.' : 'Access expired. Checking cleanup...'}</p><Link to={'/receipt/' + job.receiptId}>View signed receipt &rarr;</Link>
+                {job.receiptId && <div className="receipt-notice"><p>{job.purged ? 'File expired. The station copy and key were removed.' : expires > now ? 'Operator access locked. File expires in ' + formatRemaining(expires - now) + '.' : 'Access expired. Checking cleanup...'}</p><Link to={'/receipt/' + job.receiptId}>View signed receipt &rarr;</Link>
                   <p>Receipt code <code style={{userSelect:'all',overflowWrap:'anywhere'}}>{job.receiptId}</code></p>
                   <ReceiptDownload code={job.receiptId}/></div>}
                 {isAudit && <p className="ws-audit-id">Job {job.id} · {job.purged ? 'File and key removed' : 'Cleanup pending'}</p>}
-                {ready && !isAudit && <div className="ws-job-foot"><small>{roomSize > 1 ? 'Start by ' + new Date(expires).toLocaleTimeString() + ' to keep this room open' : 'Available until ' + new Date(expires).toLocaleTimeString()}</small>
+                {status === 'WAITING' && !isAudit && job.roomExpiresAt && <div className="ws-job-foot"><small>Queued · room expires in {formatRemaining(roomExpires - now)} (at {new Date(roomExpires).toLocaleTimeString()})</small></div>}
+                {ready && !isAudit && <div className="ws-job-foot"><small>{job.roomExpiresAt ? `Room expires in ${formatRemaining(roomExpires - now)} (at ${new Date(roomExpires).toLocaleTimeString()})` : `Available for ${formatRemaining(expires - now)} · until ${new Date(expires).toLocaleTimeString()}`}</small>
                   {isOperator && <button disabled={!connected || printing.includes(job.id)} title={printerConfigured === false ? 'Start a one-minute demo print' : undefined} className="ws-primary" onClick={() => print(job)}><Printer size={15} />{printing.includes(job.id) ? 'Sending…' : 'Print'}</button>}</div>}
               </li>;
             })}</ul>}

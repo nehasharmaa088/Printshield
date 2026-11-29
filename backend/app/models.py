@@ -49,6 +49,7 @@ class PrintJob(Base):
 
     # Expiration & Station Routing
     expires_at = Column(DateTime, nullable=True)
+    room_expires_at = Column(DateTime, nullable=True)
     configured_at = Column(DateTime, nullable=True)
     station_id = Column(String(64), default="TERM-CYBERHUB-04", nullable=False)
     printer_id = Column(String(64), default="prt-01", nullable=True)
@@ -103,6 +104,7 @@ class PrintJob(Base):
                 "printer_id": self.printer_id,
                 "configured_at": self.configured_at.isoformat() if self.configured_at else None,
                 "expires_at": self.expires_at.isoformat() if self.expires_at else None,
+                "room_expires_at": self.room_expires_at.isoformat() if self.room_expires_at else None,
             },
             "shredded_at": self.shredded_at.isoformat() if self.shredded_at else None,
             "shredding_hash": self.shredding_hash,
